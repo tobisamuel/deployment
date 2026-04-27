@@ -270,28 +270,12 @@ Roughly 12+ hours.
 Brimble deploy:
 
 ```text
-<your Brimble URL>
+https://tacticboard.brimble.app/
 ```
 
 Feedback:
 
 ```text
-I deployed <app name> on Brimble. The experience was <brief honest summary>.
-
-The main friction I hit was <specific bug/confusing step/missing feature>. I would improve <specific part of the flow>, especially around <logs/env vars/build errors/domain setup/docs>.
-
-Overall, <one direct closing sentence>.
+- i had trouble deploying an expo web project due to lack of ability to configure the "start" command
+- Also experienced some stale/cached state on the same project due to frequent deletion and recreation of project. This often prevented me from reading logs.
 ```
-
-## Loom Walkthrough
-
-Suggested 5–10 minute walkthrough:
-
-1. Run `docker compose up --build`.
-2. Open the dashboard at `http://localhost`.
-3. Deploy `examples/node-hello.zip`.
-4. Show live SSE logs.
-5. Open the generated deployment URL.
-6. Deploy a public Git repo.
-7. Walk through the key API modules, Caddy config, and Compose file.
-8. Explain limitations and what I would improve next.
