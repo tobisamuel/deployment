@@ -1,0 +1,42 @@
+{
+  "name": "@repo/api",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "dev": "bun run --watch src/server.ts",
+    "build": "bun build src/server.ts --target bun --outdir dist",
+    "test": "bun test",
+    "check-types": "tsc --noEmit",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "drizzle-kit migrate",
+    "db:push": "drizzle-kit push",
+    "db:studio": "drizzle-kit studio"
+  },
+  "dependencies": {
+    "@elysiajs/cors": "^1.4.2",
+    "@elysiajs/openapi": "^1.4.15",
+    "@sinclair/typebox": "^0.34.49",
+    "@t3-oss/env-core": "^0.13.11",
+    "dockerode": "latest",
+    "drizzle-orm": "^0.45.2",
+    "drizzle-typebox": "^0.3.3",
+    "elysia": "latest",
+    "nanoid": "^5.1.9",
+    "pino": "^10.3.1",
+    "tar-stream": "^3.1.8",
+    "yauzl": "^3.3.0",
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/dockerode": "latest",
+    "@types/tar-stream": "^3.1.4",
+    "@types/yauzl": "^2.10.3",
+    "bun-types": "latest",
+    "drizzle-kit": "^0.31.10",
+    "typescript": "5.9.2"
+  }
+}

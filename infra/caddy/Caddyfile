@@ -1,0 +1,24 @@
+# Global options
+{
+	admin 0.0.0.0:2019
+}
+
+# Control-plane only — matches requests for the bare hostname.
+# Deployment subdomain routes (e.g. dep123.localhost) are appended
+# at runtime via the Caddy admin API and fall through to srv0 after
+# this terminal block.
+http://localhost {
+	encode zstd gzip
+
+	handle /api/* {
+		reverse_proxy api:3001 {
+			flush_interval -1
+		}
+	}
+
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+}

@@ -1,0 +1,57 @@
+services:
+  buildkit:
+    image: moby/buildkit:v0.29.0
+    command: --addr tcp://0.0.0.0:1234
+    restart: unless-stopped
+    privileged: true
+    networks:
+      - control
+
+  caddy:
+    build:
+      context: .
+      dockerfile: infra/caddy/Dockerfile
+      args:
+        VITE_API_URL: http://localhost
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      # Uncomment to expose Caddy admin API for local debugging (API reaches it via internal network already):
+      # - "127.0.0.1:2019:2019"
+    volumes:
+      - ./infra/caddy/Caddyfile:/etc/caddy/Caddyfile
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - control
+      - deployment_apps
+    depends_on:
+      - api
+
+  api:
+    build:
+      context: .
+      dockerfile: infra/api/Dockerfile
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      DEPLOYMENT_HOST_SUFFIX: ${DEPLOYMENT_HOST_SUFFIX:-localhost}
+      BUILDKIT_HOST: tcp://buildkit:1234
+    volumes:
+      - api_data:/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - control
+      - deployment_apps
+    depends_on:
+      - buildkit
+
+volumes:
+  caddy_data:
+  caddy_config:
+  api_data:
+
+networks:
+  control: {}
+  deployment_apps:
+    name: deployment_apps
