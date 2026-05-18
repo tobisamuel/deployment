@@ -1,3 +1,4 @@
+// eslint-disable-next-line unicorn/prefer-module
 const http = require("node:http");
 
 const port = process.env.PORT || 3000;

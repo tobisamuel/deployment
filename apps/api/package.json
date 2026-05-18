@@ -17,26 +17,29 @@
     "db:studio": "drizzle-kit studio"
   },
   "dependencies": {
-    "@elysiajs/cors": "^1.4.2",
-    "@elysiajs/openapi": "^1.4.15",
-    "@sinclair/typebox": "^0.34.49",
+    "@effect/platform-bun": "4.0.0-beta.66",
+    "@effect/sql-pg": "^4.0.0-beta.66",
+    "@elysiajs/cors": "1.4.2",
+    "@elysiajs/openapi": "1.4.15",
     "@t3-oss/env-core": "^0.13.11",
-    "dockerode": "latest",
-    "drizzle-orm": "^0.45.2",
-    "drizzle-typebox": "^0.3.3",
+    "dockerode": "^5.0.0",
+    "drizzle-orm": "1.0.0-rc.2",
+    "effect": "4.0.0-beta.66",
     "elysia": "latest",
-    "nanoid": "^5.1.9",
+    "nanoid": "^5.1.11",
+    "pg": "^8.20.0",
     "pino": "^10.3.1",
-    "tar-stream": "^3.1.8",
+    "tar-stream": "^3.2.0",
     "yauzl": "^3.3.0",
-    "zod": "^4.3.6"
+    "zod": "^4.4.2"
   },
   "devDependencies": {
-    "@types/dockerode": "latest",
+    "@types/dockerode": "^4.0.1",
+    "@types/pg": "^8.20.0",
     "@types/tar-stream": "^3.1.4",
     "@types/yauzl": "^2.10.3",
     "bun-types": "latest",
-    "drizzle-kit": "^0.31.10",
+    "drizzle-kit": "^1.0.0-rc.2",
     "typescript": "5.9.2"
   }
 }

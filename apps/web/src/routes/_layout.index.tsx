@@ -100,7 +100,7 @@ const IndexPage = () => {
                 {" — "}
                 <span className="font-mono">
                   {deployment.sourceType === "git"
-                    ? deployment.sourceRef.replace(/^https?:\/\/[^/]+/, "")
+                    ? deployment.sourceRef.replace(/^https?:\/\/[^/]+/u, "")
                     : deployment.sourceRef.slice(0, 16)}
                 </span>
               </div>

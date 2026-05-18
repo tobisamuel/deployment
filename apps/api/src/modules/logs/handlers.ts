@@ -1,7 +1,9 @@
 import { Elysia, sse } from "elysia";
-import { setTimeout as sleep } from "node:timers/promises";
-import { deploymentParams } from "../../shared/db/model.js";
+import { Effect, PubSub, Schema } from "effect";
+
 import { logsPlugin } from "./index.js";
+
+const LogDeploymentParams = Schema.Struct({ id: Schema.String });
 
 export const logsRoutes = new Elysia().use(logsPlugin).get(
   "/:id/logs",
@@ -14,42 +16,32 @@ export const logsRoutes = new Elysia().use(logsPlugin).get(
     const rawLastId = headers["last-event-id"] ?? headers["Last-Event-ID"];
     const fromSeq = rawLastId ? Number.parseInt(String(rawLastId), 10) : 0;
 
-    // Subscribe FIRST to capture any lines published while we replay history.
-    const { entries: live, unsubscribe } = logBus.subscribe(id, fromSeq);
+    const { subscription, unsubscribe } = logBus.subscribe(id);
 
     try {
-      const history = logStore.readAfter(id, fromSeq);
+      const history = await logStore.readAfter(id, fromSeq);
       const lastHistorySeq = history.at(-1)?.seq ?? fromSeq;
 
       for (const entry of history) {
         yield sse({ data: entry, event: "log", id: String(entry.seq) });
       }
 
-      // Drain anything buffered during history replay, skipping overlap.
-      while (live.length > 0) {
-        const entry = live.shift();
-        if (entry && entry.seq > lastHistorySeq) {
-          yield sse({ data: entry, event: "log", id: String(entry.seq) });
-        }
-      }
-
-      // Stream live from here.
-      let lastKeepalive = Date.now();
-
       while (true) {
-        const entry = live.shift();
+        const result = await Effect.runPromise(
+          PubSub.take(subscription).pipe(Effect.timeoutOption(15_000)),
+        );
 
-        if (entry) {
-          yield sse({ data: entry, event: "log", id: String(entry.seq) });
+        if (result._tag === "None") {
+          yield sse({ data: { ts: Date.now() }, event: "keepalive" });
           continue;
         }
 
-        if (Date.now() - lastKeepalive > 15_000) {
-          yield sse({ data: { ts: Date.now() }, event: "keepalive" });
-          lastKeepalive = Date.now();
+        const entry = result.value;
+        if (entry.seq <= lastHistorySeq) {
+          continue;
         }
 
-        await sleep(100);
+        yield sse({ data: entry, event: "log", id: String(entry.seq) });
       }
     } finally {
       unsubscribe();
@@ -57,6 +49,6 @@ export const logsRoutes = new Elysia().use(logsPlugin).get(
   },
   {
     detail: { summary: "Stream deployment logs (SSE)", tags: ["Deployments"] },
-    params: deploymentParams,
+    params: Schema.toStandardSchemaV1(LogDeploymentParams),
   },
 );

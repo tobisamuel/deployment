@@ -1,18 +1,67 @@
 import { Elysia, t } from "elysia";
+import { Effect, Schema } from "effect";
 
-import { createDeploymentBody, deploymentParams, deploymentQuery } from "../../shared/db/model.js";
+import { runAppEffect } from "../../shared/effect/runtime.js";
 import { logsPlugin } from "../logs/index.js";
 import type { LogEntry } from "../logs/index.js";
 
-import * as service from "./service.js";
-import { runDeploymentPipeline } from "./orchestrator.js";
+import { Deployments } from "./service.js";
+import { DeploymentScheduler } from "./scheduler.js";
 import { logsRoutes } from "../logs/handlers.js";
-import * as uploads from "./uploads.js";
+import { Uploads } from "./uploads.js";
 
-let seqCounter = 0;
-const nextSeq = () => {
-  seqCounter += 1;
-  return seqCounter;
+const CreateDeploymentBody = Schema.Struct({
+  source: Schema.Union([
+    Schema.Struct({
+      ref: Schema.optional(
+        Schema.String.pipe(
+          Schema.withDecodingDefaultKey(Effect.succeed("main")),
+        ),
+      ),
+      type: Schema.Literal("git"),
+      url: Schema.String,
+    }),
+    Schema.Struct({
+      fileId: Schema.String,
+      type: Schema.Literal("upload"),
+    }),
+  ]),
+});
+type CreateDeploymentBody = typeof CreateDeploymentBody.Type;
+
+const DeploymentParams = Schema.Struct({ id: Schema.String });
+const DeploymentQuery = Schema.Struct({
+  cursor: Schema.optional(Schema.String),
+  limit: Schema.optional(
+    Schema.Number.pipe(
+      Schema.check(Schema.isInt()),
+      Schema.check(Schema.isGreaterThanOrEqualTo(1)),
+    ),
+  ).pipe(Schema.withDecodingDefaultKey(Effect.succeed(20))),
+});
+
+const makePublisher = async (
+  deploymentId: string,
+  logBus: { publish(channel: string, entry: LogEntry): void },
+  logStore: {
+    append(deploymentId: string, entry: LogEntry): void;
+    lastEntry(deploymentId: string): Promise<LogEntry | undefined>;
+  },
+): Promise<(stream: LogEntry["stream"], line: string) => void> => {
+  const last = await logStore.lastEntry(deploymentId);
+  let seq = last?.seq ?? 0;
+
+  return (stream, line) => {
+    seq += 1;
+    const entry: LogEntry = {
+      line,
+      seq,
+      stream,
+      ts: Date.now(),
+    };
+    logStore.append(deploymentId, entry);
+    logBus.publish(deploymentId, entry);
+  };
 };
 
 export const deploymentsRoutes = new Elysia({ prefix: "/deployments" })
@@ -27,108 +76,116 @@ export const deploymentsRoutes = new Elysia({ prefix: "/deployments" })
               type: "git" as const,
               url: body.source.url,
             }
-          : {
-              fileId: body.source.fileId,
-              type: "upload" as const,
-            };
+          : { fileId: body.source.fileId, type: "upload" as const };
 
-      const deployment = await service.create({
-        ref: source.type === "git" ? source.url : source.fileId,
-        type: source.type,
-      });
+      const deployment = await runAppEffect(
+        Deployments.use((deployments) =>
+          deployments.create({
+            ref: source.type === "git" ? source.url : source.fileId,
+            type: source.type,
+          }),
+        ),
+      );
 
-      const publish = (stream: LogEntry["stream"], line: string) => {
-        const entry: LogEntry = { line, seq: nextSeq(), stream, ts: Date.now() };
-        logStore.append(deployment.id, entry);
-        logBus.publish(deployment.id, entry);
-      };
-
-      // Fire and forget - pipeline runs in background
-      // We intentionally don't await here so the API returns immediately
-      // while the deployment pipeline executes asynchronously.
-      (async () => {
-        try {
-          await runDeploymentPipeline({ deploymentId: deployment.id, publish, source });
-        } catch (error) {
-          // Orchestrator is self-contained; reaching here means a programming error.
-          console.error(`[deployment:${deployment.id}] unexpected pipeline error`, error);
-        }
-      })();
+      const publish = await makePublisher(deployment.id, logBus, logStore);
+      await runAppEffect(
+        DeploymentScheduler.use((scheduler) =>
+          scheduler.enqueue({
+            cleanup: () => logBus.cleanup(deployment.id),
+            deploymentId: deployment.id,
+            publish,
+            source,
+          }),
+        ),
+      );
 
       return { deployment };
     },
     {
-      body: createDeploymentBody,
+      body: Schema.toStandardSchemaV1(CreateDeploymentBody),
       detail: { summary: "Create deployment", tags: ["Deployments"] },
     },
   )
   .get(
     "/",
     async ({ query }) => {
-      const items = await service.list(query.cursor, query.limit);
+      const items = await runAppEffect(
+        Deployments.use((deployments) =>
+          deployments.list(query.cursor, query.limit),
+        ),
+      );
       return items;
     },
     {
       detail: { summary: "List deployments", tags: ["Deployments"] },
-      query: deploymentQuery,
+      query: Schema.toStandardSchemaV1(DeploymentQuery),
     },
   )
   .get(
     "/:id",
     async ({ params }) => {
-      const deployment = await service.getById(params.id);
+      const deployment = await runAppEffect(
+        Deployments.use((deployments) => deployments.getById(params.id)),
+      );
+
       return { deployment };
     },
     {
       detail: { summary: "Get deployment", tags: ["Deployments"] },
-      params: deploymentParams,
+      params: Schema.toStandardSchemaV1(DeploymentParams),
     },
   )
   .delete(
     "/:id",
     async ({ params }) => {
-      await service.destroy(params.id);
+      await runAppEffect(
+        Deployments.use((deployments) => deployments.destroy(params.id)),
+      );
       return { deleted: true };
     },
     {
       detail: { summary: "Delete deployment", tags: ["Deployments"] },
-      params: deploymentParams,
+      params: Schema.toStandardSchemaV1(DeploymentParams),
     },
   )
   .post(
     "/:id/redeploy",
     async ({ params, logBus, logStore }) => {
-      const old = await service.getById(params.id);
+      const old = await runAppEffect(
+        Deployments.use((deployments) => deployments.getById(params.id)),
+      );
 
       const source =
         old.sourceType === "git"
           ? { type: "git" as const, url: old.sourceRef }
           : { fileId: old.sourceRef, type: "upload" as const };
 
-      const deployment = await service.create({
-        ref: old.sourceRef,
-        type: source.type,
-      });
+      const deployment = await runAppEffect(
+        Deployments.use((deployments) =>
+          deployments.create({
+            ref: old.sourceRef,
+            type: source.type,
+          }),
+        ),
+      );
 
-      const publish = (stream: LogEntry["stream"], line: string) => {
-        const entry: LogEntry = { line, seq: nextSeq(), stream, ts: Date.now() };
-        logStore.append(deployment.id, entry);
-        logBus.publish(deployment.id, entry);
-      };
-
-      (async () => {
-        try {
-          await runDeploymentPipeline({ deploymentId: deployment.id, publish, source });
-        } catch (error) {
-          console.error(`[deployment:${deployment.id}] unexpected pipeline error`, error);
-        }
-      })();
+      const publish = await makePublisher(deployment.id, logBus, logStore);
+      await runAppEffect(
+        DeploymentScheduler.use((scheduler) =>
+          scheduler.enqueue({
+            cleanup: () => logBus.cleanup(deployment.id),
+            deploymentId: deployment.id,
+            publish,
+            source,
+          }),
+        ),
+      );
 
       return { deployment };
     },
     {
       detail: { summary: "Redeploy", tags: ["Deployments"] },
-      params: deploymentParams,
+      params: Schema.toStandardSchemaV1(DeploymentParams),
     },
   )
   .use(logsRoutes);
@@ -139,13 +196,19 @@ export const uploadsRoutes = new Elysia({ prefix: "/uploads" }).post(
     const { file } = body;
     const arrayBuffer = await file.arrayBuffer();
 
-    const upload = await uploads.saveUpload(file.name, arrayBuffer, file.type);
+    const upload = await runAppEffect(
+      Uploads.use((uploads) =>
+        uploads.saveUpload(file.name, arrayBuffer, file.type),
+      ),
+    );
 
     return { upload };
   },
   {
     body: t.Object({
-      file: t.File({ maxSize: "50m" }),
+      file: t.File({
+        maxSize: "100m",
+      }),
     }),
     detail: { summary: "Upload a file", tags: ["Uploads"] },
   },

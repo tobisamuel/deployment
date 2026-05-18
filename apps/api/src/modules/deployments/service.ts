@@ -1,102 +1,185 @@
 import { customAlphabet } from "nanoid";
+import { Context, Effect, Layer } from "effect";
 
-import { conflict, notFound } from "../../shared/errors.js";
 import type { InsertDeployment, SelectDeployment } from "../../shared/db/model.js";
-import { removeRoute } from "./caddy.js";
-import { stopContainer, removeContainer } from "../runtime/docker.js";
-import * as logStreams from "../logs/index.js";
+import { ConflictError, NotFoundError } from "../../shared/errors.js";
+import type { AppError } from "../../shared/errors.js";
+import { CaddyRoutes } from "./caddy.js";
+import { LogStreams } from "../logs/index.js";
+import { ContainerRuntime } from "../runtime/docker.js";
 
-import * as repo from "./repo.js";
 import { transition } from "./machine.js";
-import type { DeploymentEvent, DeploymentStatus } from "./types.js";
+import { DeploymentRepo } from "./repo.js";
+import type { DeploymentEvent } from "./types.js";
 
 const ALPHABET = "23456789abcdefghijkmnopqrstuvwxyz";
 const generateId = customAlphabet(ALPHABET, 8);
 
-export const create = (source: { type: "git" | "upload"; ref: string }) => {
-  const id = generateId();
+export interface DeploymentSourceInput {
+  readonly type: "git" | "upload";
+  readonly ref: string;
+}
 
-  return repo.create({
-    containerId: null,
-    error: null,
-    id,
-    imageTag: null,
-    sourceRef: source.ref,
-    sourceType: source.type,
-    status: "pending",
-    url: null,
-  });
+const applyEventPatch = (event: DeploymentEvent): Partial<InsertDeployment> => {
+  switch (event.type) {
+    case "build_succeeded": {
+      return { imageTag: event.imageTag };
+    }
+    case "deploy_succeeded": {
+      return { containerId: event.containerId, url: event.url };
+    }
+    case "build_failed":
+    case "deploy_failed": {
+      return { error: event.reason };
+    }
+    default: {
+      return {};
+    }
+  }
 };
 
-export const getById = async (id: string): Promise<SelectDeployment> => {
-  const row = await repo.getById(id);
-
-  if (!row) {
-    throw notFound("deployment", id);
+export class Deployments extends Context.Service<
+  Deployments,
+  {
+    applyEvent(id: string, event: DeploymentEvent): Effect.Effect<SelectDeployment, AppError>;
+    buildFailed(id: string, reason: string): Effect.Effect<SelectDeployment, AppError>;
+    buildSucceeded(id: string, imageTag: string): Effect.Effect<SelectDeployment, AppError>;
+    create(source: DeploymentSourceInput): Effect.Effect<SelectDeployment, AppError>;
+    deployFailed(id: string, reason: string): Effect.Effect<SelectDeployment, AppError>;
+    deploySucceeded(
+      id: string,
+      url: string,
+      containerId: string,
+    ): Effect.Effect<SelectDeployment, AppError>;
+    destroy(id: string): Effect.Effect<void, AppError>;
+    getById(id: string): Effect.Effect<SelectDeployment, AppError>;
+    list(cursor?: string, limit?: number): Effect.Effect<SelectDeployment[], AppError>;
+    startBuild(id: string): Effect.Effect<SelectDeployment, AppError>;
   }
+>()("app/Deployments") {
+  static readonly layer = Layer.effect(
+    Deployments,
+    Effect.gen(function* layer() {
+      const repo = yield* DeploymentRepo;
+      const caddy = yield* CaddyRoutes;
+      const logs = yield* LogStreams;
+      const containers = yield* ContainerRuntime;
 
-  return row;
-};
+      const create = Effect.fn("Deployments.create")(function* create(
+        source: DeploymentSourceInput,
+      ) {
+        const id = generateId();
 
-export const list = (cursor?: string, limit?: number) => repo.list(cursor, limit);
+        return yield* repo.create({
+          containerId: null,
+          createdAt: new Date(),
+          error: null,
+          id,
+          imageTag: null,
+          sourceRef: source.ref,
+          sourceType: source.type,
+          status: "pending",
+          updatedAt: new Date(),
+          url: null,
+        });
+      });
 
-export const destroy = async (id: string): Promise<void> => {
-  const deployment = await getById(id);
+      const getById = Effect.fn("Deployments.getById")(function* getById(id: string) {
+        const row = yield* repo.getById(id);
 
-  if (deployment.containerId) {
-    logStreams.stopStream(deployment.containerId);
-  }
+        if (!row) {
+          return yield* new NotFoundError({ id, resource: "deployment" });
+        }
 
-  await removeRoute(id).catch((error) => {
-    console.error(`[destroy] failed to remove route for ${id}`, error);
-  });
+        return row;
+      });
 
-  if (deployment.containerId) {
-    await stopContainer(deployment.containerId);
-    await removeContainer(deployment.containerId);
-  }
+      const list = (cursor?: string, limit?: number) =>
+        repo.list(cursor, limit).pipe(Effect.withSpan("Deployments.list"));
 
-  await repo.remove(id);
-};
+      const destroy = Effect.fn("Deployments.destroy")(function* destroy(id: string) {
+        const deployment = yield* getById(id);
 
-export const applyEvent = async (id: string, event: DeploymentEvent): Promise<SelectDeployment> => {
-  const current = await getById(id);
-  const nextStatus = transition(current.status as DeploymentStatus, event);
+        if (deployment.containerId) {
+          yield* logs.stopStream(deployment.containerId);
+        }
 
-  const patch: Partial<InsertDeployment> = {};
+        yield* caddy.removeRoute(id).pipe(Effect.ignore);
 
-  if (event.type === "build_succeeded") {
-    patch.imageTag = event.imageTag;
-  }
+        if (deployment.containerId) {
+          yield* containers.stopContainer(deployment.containerId).pipe(Effect.ignore);
+          yield* containers.removeContainer(deployment.containerId).pipe(Effect.ignore);
+        }
 
-  if (event.type === "deploy_succeeded") {
-    patch.url = event.url;
-    patch.containerId = event.containerId;
-  }
+        if (deployment.imageTag) {
+          yield* containers.removeImage(deployment.imageTag).pipe(Effect.ignore);
+        }
 
-  if (event.type === "build_failed" || event.type === "deploy_failed") {
-    patch.error = event.reason;
-  }
+        yield* repo.remove(id);
+      });
 
-  const updated = await repo.update(id, current.status, { status: nextStatus, ...patch });
+      const applyEvent = Effect.fn("Deployments.applyEvent")(function* applyEvent(
+        id: string,
+        event: DeploymentEvent,
+      ) {
+        const current = yield* getById(id);
 
-  if (!updated) {
-    throw conflict(`deployment ${id} status changed concurrently (expected ${current.status})`);
-  }
+        // Effect.sync: any throw from transition() becomes a Die defect —
+        // illegal transitions are bugs, not recoverable errors.
+        const nextStatus = yield* Effect.sync(() => transition(current.status, event));
 
-  return updated;
-};
+        const patch = applyEventPatch(event);
 
-export const startBuild = (id: string) => applyEvent(id, { type: "start_build" });
+        const updated = yield* repo.update(id, current.status, {
+          status: nextStatus,
+          updatedAt: new Date(),
+          ...patch,
+        });
 
-export const buildSucceeded = (id: string, imageTag: string) =>
-  applyEvent(id, { imageTag, type: "build_succeeded" });
+        if (!updated) {
+          return yield* new ConflictError({
+            message: `deployment ${id} status changed concurrently (expected ${current.status})`,
+          });
+        }
 
-export const buildFailed = (id: string, reason: string) =>
-  applyEvent(id, { reason, type: "build_failed" });
+        return updated;
+      });
 
-export const deploySucceeded = (id: string, url: string, containerId: string) =>
-  applyEvent(id, { containerId, type: "deploy_succeeded", url });
+      const startBuild = (id: string) =>
+        applyEvent(id, { type: "start_build" }).pipe(Effect.withSpan("Deployments.startBuild"));
 
-export const deployFailed = (id: string, reason: string) =>
-  applyEvent(id, { reason, type: "deploy_failed" });
+      const buildSucceeded = (id: string, imageTag: string) =>
+        applyEvent(id, { imageTag, type: "build_succeeded" }).pipe(
+          Effect.withSpan("Deployments.buildSucceeded"),
+        );
+
+      const buildFailed = (id: string, reason: string) =>
+        applyEvent(id, { reason, type: "build_failed" }).pipe(
+          Effect.withSpan("Deployments.buildFailed"),
+        );
+
+      const deploySucceeded = (id: string, url: string, containerId: string) =>
+        applyEvent(id, { containerId, type: "deploy_succeeded", url }).pipe(
+          Effect.withSpan("Deployments.deploySucceeded"),
+        );
+
+      const deployFailed = (id: string, reason: string) =>
+        applyEvent(id, { reason, type: "deploy_failed" }).pipe(
+          Effect.withSpan("Deployments.deployFailed"),
+        );
+
+      return Deployments.of({
+        applyEvent,
+        buildFailed,
+        buildSucceeded,
+        create,
+        deployFailed,
+        deploySucceeded,
+        destroy,
+        getById,
+        list,
+        startBuild,
+      });
+    }),
+  );
+}

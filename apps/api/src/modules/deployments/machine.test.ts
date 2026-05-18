@@ -48,7 +48,7 @@ describe("deployment state machine", () => {
     it("throws on illegal transition", () => {
       expect(() =>
         transition("pending", { containerId: "x", type: "deploy_succeeded", url: "x" }),
-      ).toThrow("illegal transition");
+      ).toThrow("illegal state machine transition");
     });
   });
 

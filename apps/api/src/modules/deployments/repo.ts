@@ -1,50 +1,104 @@
-import { eq, and, desc, lt } from "drizzle-orm";
+import { and, desc, eq, lt } from "drizzle-orm";
+import { Context, Effect, Layer } from "effect";
 
-import { db } from "../../shared/db/client.js";
-import { deployments } from "../../shared/db/schema.js";
+import { DatabaseClient } from "../../shared/db/client.js";
 import type { InsertDeployment, SelectDeployment } from "../../shared/db/model.js";
-import type { DeploymentStatus } from "../deployments/types.js";
+import { deployments } from "../../shared/db/schema.js";
+import { DatabaseError } from "../../shared/errors.js";
+import type { AppError } from "../../shared/errors.js";
+import type { DeploymentStatus } from "./types.js";
 
-export const create = async (data: InsertDeployment): Promise<SelectDeployment> => {
-  const [row] = await db.insert(deployments).values(data).returning();
-  if (!row) {
-    throw new Error("insert returned no rows");
+const firstReturnedRow =
+  <A>(operation: string) =>
+  ([row]: readonly A[]) =>
+    row
+      ? Effect.succeed(row)
+      : Effect.fail(new DatabaseError({ cause: "query returned no rows", operation }));
+
+const mapDbError = (operation: string) => (cause: unknown) =>
+  new DatabaseError({ cause, operation });
+
+export class DeploymentRepo extends Context.Service<
+  DeploymentRepo,
+  {
+    create(data: InsertDeployment): Effect.Effect<SelectDeployment, AppError>;
+    getById(id: string): Effect.Effect<SelectDeployment | undefined, AppError>;
+    list(cursor?: string, limit?: number): Effect.Effect<SelectDeployment[], AppError>;
+    remove(id: string): Effect.Effect<void, AppError>;
+    update(
+      id: string,
+      currentStatus: DeploymentStatus,
+      data: Partial<InsertDeployment>,
+    ): Effect.Effect<SelectDeployment | undefined, AppError>;
   }
-  return row;
-};
+>()("app/DeploymentRepo") {
+  static readonly layer = Layer.effect(
+    DeploymentRepo,
+    Effect.gen(function* layer() {
+      const db = yield* DatabaseClient;
 
-export const getById = (id: string): Promise<SelectDeployment | undefined> =>
-  db.query.deployments.findFirst({ where: eq(deployments.id, id) });
+      const create = (data: InsertDeployment) =>
+        db
+          .insert(deployments)
+          .values(data)
+          .returning()
+          .pipe(
+            Effect.withSpan("DeploymentRepo.create"),
+            Effect.mapError(mapDbError("create deployment")),
+            Effect.flatMap(firstReturnedRow("create deployment")),
+          );
 
-export const list = (cursor?: string, limit = 20): Promise<SelectDeployment[]> => {
-  if (cursor) {
-    return db.query.deployments.findMany({
-      limit,
-      orderBy: desc(deployments.createdAt),
-      where: lt(deployments.createdAt, new Date(cursor)),
-    });
-  }
+      const getById = (id: string) =>
+        db
+          .select()
+          .from(deployments)
+          .where(eq(deployments.id, id))
+          .limit(1)
+          .pipe(
+            Effect.withSpan("DeploymentRepo.getById"),
+            Effect.mapError(mapDbError("get deployment by id")),
+            Effect.map(([row]) => row),
+          );
 
-  return db.query.deployments.findMany({
-    limit,
-    orderBy: desc(deployments.createdAt),
-  });
-};
+      const list = (cursor?: string, limit = 20) =>
+        db
+          .select()
+          .from(deployments)
+          .where(cursor ? lt(deployments.createdAt, new Date(cursor)) : undefined)
+          .orderBy(desc(deployments.createdAt))
+          .limit(limit)
+          .pipe(
+            Effect.withSpan("DeploymentRepo.list"),
+            Effect.mapError(mapDbError("list deployments")),
+          );
 
-export const update = async (
-  id: string,
-  currentStatus: DeploymentStatus,
-  data: Partial<InsertDeployment>,
-): Promise<SelectDeployment | undefined> => {
-  const [row] = await db
-    .update(deployments)
-    .set(data)
-    .where(and(eq(deployments.id, id), eq(deployments.status, currentStatus)))
-    .returning();
+      const update = (
+        id: string,
+        currentStatus: DeploymentStatus,
+        data: Partial<InsertDeployment>,
+      ) =>
+        db
+          .update(deployments)
+          .set(data)
+          .where(and(eq(deployments.id, id), eq(deployments.status, currentStatus)))
+          .returning()
+          .pipe(
+            Effect.withSpan("DeploymentRepo.update"),
+            Effect.mapError(mapDbError("update deployment")),
+            Effect.map(([row]) => row),
+          );
 
-  return row;
-};
+      const remove = (id: string) =>
+        db
+          .delete(deployments)
+          .where(eq(deployments.id, id))
+          .pipe(
+            Effect.withSpan("DeploymentRepo.remove"),
+            Effect.mapError(mapDbError("remove deployment")),
+            Effect.asVoid,
+          );
 
-export const remove = async (id: string): Promise<void> => {
-  await db.delete(deployments).where(eq(deployments.id, id));
-};
+      return DeploymentRepo.of({ create, getById, list, remove, update });
+    }),
+  );
+}

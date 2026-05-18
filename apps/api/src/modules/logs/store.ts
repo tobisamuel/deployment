@@ -1,8 +1,10 @@
-import { readFileSync, createWriteStream } from "node:fs";
+import { createWriteStream } from "node:fs";
+import { readFile } from "node:fs/promises";
 import type { WriteStream } from "node:fs";
 import { join } from "node:path";
 
 import { paths } from "../../shared/config/paths.js";
+import { appLogger } from "../../shared/logger.js";
 import type { LogEntry } from "./bus.js";
 
 export class LogStore {
@@ -21,6 +23,10 @@ export class LogStore {
     let stream = this.streams.get(deploymentId);
     if (!stream) {
       stream = createWriteStream(this.filePath(deploymentId), { flags: "a" });
+      stream.on("error", (err) => {
+        appLogger.error({ deploymentId, err }, "log write stream error");
+        this.streams.delete(deploymentId);
+      });
       this.streams.set(deploymentId, stream);
     }
     return stream;
@@ -46,18 +52,22 @@ export class LogStore {
     }
   }
 
-  readAfter(deploymentId: string, fromSeq: number): LogEntry[] {
+  readAfter(deploymentId: string, fromSeq: number): Promise<LogEntry[]> {
     return this.readFiltered(deploymentId, (entry) => entry.seq > fromSeq);
   }
 
-  readAll(deploymentId: string): LogEntry[] {
-    return this.readFiltered(deploymentId, () => true);
+  async lastEntry(deploymentId: string): Promise<LogEntry | undefined> {
+    const all = await this.readFiltered(deploymentId, () => true);
+    return all.at(-1);
   }
 
-  private readFiltered(deploymentId: string, predicate: (entry: LogEntry) => boolean): LogEntry[] {
+  private async readFiltered(
+    deploymentId: string,
+    predicate: (entry: LogEntry) => boolean,
+  ): Promise<LogEntry[]> {
     let raw: string;
     try {
-      raw = readFileSync(this.filePath(deploymentId), "utf-8");
+      raw = await readFile(this.filePath(deploymentId), "utf-8");
     } catch {
       return [];
     }

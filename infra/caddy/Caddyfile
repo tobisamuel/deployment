@@ -1,6 +1,6 @@
 # Global options
 {
-	admin 0.0.0.0:2019
+	admin unix//run/caddy-admin/caddy-admin.sock|0666
 }
 
 # Control-plane only — matches requests for the bare hostname.

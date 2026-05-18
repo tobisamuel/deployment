@@ -4,8 +4,12 @@ import { createInterface } from "node:readline";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import Dockerode from "dockerode";
+import { Context, Effect, Layer } from "effect";
 
+import type { ExternalError } from "../../shared/errors.js";
 import { apiEnv } from "../../shared/config/env.js";
+import { tryExternal } from "../../shared/effect/try.js";
+import { appLogger } from "../../shared/logger.js";
 
 export interface ContainerInfo {
   id: string;
@@ -15,6 +19,7 @@ export interface ContainerInfo {
 }
 
 export interface RunContainerOpts {
+  capDrop?: string[];
   cpus?: number;
   env?: Record<string, string>;
   image: string;
@@ -23,13 +28,29 @@ export interface RunContainerOpts {
   name: string;
   network?: string;
   pidsLimit?: number;
+  readonlyRootfs?: boolean;
+  restartPolicy?: { maxRetryCount?: number; name: string };
+  securityOpt?: string[];
+  tmpfs?: Record<string, string>;
   volumes?: string[];
 }
 
 const docker = new Dockerode({ socketPath: apiEnv.DOCKER_SOCKET_PATH });
 
+type DestroyableStream = NodeJS.ReadableStream & {
+  destroy?: () => void;
+};
+
+const closeStream = (stream: NodeJS.ReadableStream): void => {
+  const { destroy } = stream as DestroyableStream;
+
+  if (typeof destroy === "function") {
+    destroy.call(stream);
+  }
+};
+
 const parseBytes = (input: string) => {
-  const match = input.match(/^(\d+)(m|g|k)?$/i);
+  const match = input.match(/^(\d+)(m|g|k)?$/iu);
   if (!match?.[1]) {
     return 512 * 1024 * 1024;
   }
@@ -63,6 +84,24 @@ export const runContainer = async (opts: RunContainerOpts) => {
   if (opts.pidsLimit) {
     HostConfig.PidsLimit = opts.pidsLimit;
   }
+  if (opts.capDrop) {
+    HostConfig.CapDrop = opts.capDrop;
+  }
+  if (opts.securityOpt) {
+    HostConfig.SecurityOpt = opts.securityOpt;
+  }
+  if (opts.readonlyRootfs) {
+    HostConfig.ReadonlyRootfs = true;
+  }
+  if (opts.tmpfs) {
+    HostConfig.Tmpfs = opts.tmpfs;
+  }
+  if (opts.restartPolicy) {
+    HostConfig.RestartPolicy = {
+      MaximumRetryCount: opts.restartPolicy.maxRetryCount ?? 0,
+      Name: opts.restartPolicy.name,
+    };
+  }
 
   const container = await docker.createContainer({
     Env: env,
@@ -86,7 +125,7 @@ export const stopContainer = async (containerId: string) => {
     if (status === 304) {
       return;
     }
-    console.error(`[docker] failed to stop container ${containerId}:`, error);
+    appLogger.error({ containerId, error }, "failed to stop container");
   }
 };
 
@@ -99,7 +138,20 @@ export const removeContainer = async (containerId: string) => {
     if (status === 404) {
       return;
     }
-    console.error(`[docker] failed to remove container ${containerId}:`, error);
+    appLogger.error({ containerId, error }, "failed to remove container");
+  }
+};
+
+export const removeImage = async (image: string) => {
+  const imageRef = docker.getImage(image);
+  try {
+    await imageRef.remove({ force: true });
+  } catch (error: unknown) {
+    const status = (error as { statusCode?: number }).statusCode;
+    if (status === 404 || status === 409) {
+      return;
+    }
+    appLogger.error({ error, image }, "failed to remove image");
   }
 };
 
@@ -112,17 +164,6 @@ export const inspectContainer = async (containerId: string) => {
     name: info.Name,
     status: info.State.Status,
   };
-};
-
-export const containerLogs = async (containerId: string, tail = 100) => {
-  const container = docker.getContainer(containerId);
-  const stream = await container.logs({
-    follow: false,
-    stderr: true,
-    stdout: true,
-    tail,
-  });
-  return stream.toString();
 };
 
 export const followLogs = async (
@@ -144,16 +185,26 @@ export const followLogs = async (
 
   const rl = createInterface({ input: output });
 
-  signal.addEventListener("abort", () => {
+  const abort = () => {
     raw.resume();
+    closeStream(raw);
     output.destroy();
     rl.close();
-  });
+  };
 
-  for await (const line of rl) {
-    if (line.trim()) {
-      onLine(line);
+  signal.addEventListener("abort", abort, { once: true });
+
+  try {
+    for await (const line of rl) {
+      if (line.trim()) {
+        onLine(line);
+      }
     }
+  } finally {
+    signal.removeEventListener("abort", abort);
+    closeStream(raw);
+    output.destroy();
+    rl.close();
   }
 };
 
@@ -199,14 +250,6 @@ export const waitForHealthy = async (
   throw new Error(`container ${containerName} not healthy after ${timeoutMs}ms`);
 };
 
-const parseJson = (input: string): unknown => {
-  try {
-    return JSON.parse(input);
-  } catch {
-    return undefined;
-  }
-};
-
 export const loadImage = async (
   tarPath: string,
   onProgress: (line: string) => void,
@@ -220,7 +263,12 @@ export const loadImage = async (
         continue;
       }
 
-      const parsed = parseJson(line);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(line);
+      } catch {
+        continue;
+      }
 
       if (parsed && typeof parsed === "object" && "stream" in parsed) {
         const message = String(parsed.stream).trimEnd();
@@ -247,6 +295,7 @@ export const deploy = async (opts: {
   const port = await detectExposedPort(opts.image);
 
   const containerId = await runContainer({
+    capDrop: ["ALL"],
     cpus: 0.5,
     env: { ...opts.env, PORT: String(port) },
     image: opts.image,
@@ -255,6 +304,8 @@ export const deploy = async (opts: {
     name: opts.name,
     network: opts.network ?? "deployment_apps",
     pidsLimit: 256,
+    restartPolicy: { maxRetryCount: 3, name: "on-failure" },
+    securityOpt: ["no-new-privileges"],
   });
 
   return { containerId, port };
@@ -263,7 +314,63 @@ export const deploy = async (opts: {
 export const streamLogs = (containerId: string, onLine: (line: string) => void) => {
   const ac = new AbortController();
 
-  void followLogs(containerId, onLine, ac.signal);
+  const done = (async () => {
+    try {
+      await followLogs(containerId, onLine, ac.signal);
+    } catch (error) {
+      if (!ac.signal.aborted) {
+        appLogger.warn({ containerId, error }, "container log stream ended with error");
+      }
+    }
+  })();
 
-  return { stop: () => ac.abort() };
+  return {
+    stop: async () => {
+      ac.abort();
+      await done;
+    },
+  };
 };
+
+export const watchContainerEvents = () =>
+  docker.getEvents({
+    filters: JSON.stringify({
+      event: ["die"],
+      label: ["deployment"],
+      type: ["container"],
+    }),
+  });
+
+export class ContainerRuntime extends Context.Service<
+  ContainerRuntime,
+  {
+    deploy(
+      opts: Parameters<typeof deploy>[0],
+    ): Effect.Effect<Awaited<ReturnType<typeof deploy>>, ExternalError>;
+    removeImage(image: string): Effect.Effect<void, ExternalError>;
+    removeContainer(containerId: string): Effect.Effect<void, ExternalError>;
+    stopContainer(containerId: string): Effect.Effect<void, ExternalError>;
+    streamLogs(
+      containerId: string,
+      onLine: (line: string) => void,
+    ): Effect.Effect<ReturnType<typeof streamLogs>>;
+    waitForHealthy(
+      containerName: string,
+      port: number,
+      timeoutMs?: number,
+    ): Effect.Effect<void, ExternalError>;
+  }
+>()("app/ContainerRuntime") {
+  static readonly layer = Layer.succeed(ContainerRuntime)({
+    deploy: (opts) => tryExternal("deploy container", () => deploy(opts)),
+    removeImage: (image) => tryExternal("remove image", () => removeImage(image)),
+    removeContainer: (containerId) =>
+      tryExternal("remove container", () => removeContainer(containerId)),
+    stopContainer: (containerId) => tryExternal("stop container", () => stopContainer(containerId)),
+    streamLogs: (containerId, onLine) => Effect.sync(() => streamLogs(containerId, onLine)),
+    waitForHealthy: (containerName, port, timeoutMs) =>
+      tryExternal("wait for container health", () =>
+        waitForHealthy(containerName, port, timeoutMs),
+      ),
+  });
+}

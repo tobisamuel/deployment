@@ -1,30 +1,61 @@
 import { Elysia } from "elysia";
 
-import { AppError } from "../errors.js";
+import {
+  ConflictError,
+  DatabaseError,
+  ExternalError,
+  NotFoundError,
+  QueueFullError,
+  ValidationError,
+} from "../errors.js";
+import { appLogger } from "../logger.js";
 
 export const errorHandler = new Elysia({ name: "error-handler" })
-  .error({ AppError })
-  .onError(({ code, error, status }) => {
+  .error({
+    ConflictError,
+    DatabaseError,
+    ExternalError,
+    NotFoundError,
+    QueueFullError,
+    ValidationError,
+  })
+  .onError({ as: "global" }, ({ code, error, status }) => {
     switch (code) {
-      case "AppError": {
-        return status(error.status, {
-          error: { code: error.code, message: error.message },
+      case "NotFoundError": {
+        const msg = error.id
+          ? `${error.resource} '${error.id}' not found`
+          : `${error.resource} not found`;
+        return status(404, { error: { code, message: msg } });
+      }
+      case "ConflictError": {
+        return status(409, { error: { code, message: error.message } });
+      }
+      case "ValidationError": {
+        return status(422, { error: { code, message: error.message } });
+      }
+      case "DatabaseError": {
+        appLogger.error({ cause: error.cause, operation: error.operation }, "database error");
+        return status(503, { error: { code, message: "a database operation failed" } });
+      }
+      case "ExternalError": {
+        appLogger.error({ cause: error.cause, operation: error.operation }, "external error");
+        return status(502, {
+          error: { code, message: `external operation failed: ${error.operation}` },
         });
+      }
+      case "QueueFullError": {
+        return status(503, { error: { code, message: "server is busy, retry later" } });
       }
       case "VALIDATION": {
-        return status(422, {
-          error: { code: "VALIDATION", message: error.message },
-        });
+        return status(422, { error: { code, message: error.message } });
       }
       case "NOT_FOUND": {
-        return status(404, {
-          error: { code: "NOT_FOUND", message: "route not found" },
-        });
+        return status(404, { error: { code, message: "route not found" } });
       }
       default: {
-        console.error(`[error] unhandled ${code}:`, error);
+        appLogger.error({ code, error }, "unhandled request error");
         return status(500, {
-          error: { code: "INTERNAL", message: "internal server error" },
+          error: { code: "INTERNAL_SERVER_ERROR", message: "internal server error" },
         });
       }
     }

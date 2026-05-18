@@ -1,116 +1,162 @@
 import { mkdir } from "node:fs/promises";
 
-import { migrate } from "drizzle-orm/bun-sqlite/migrator";
-import { and, not, inArray } from "drizzle-orm";
+import { BunRuntime } from "@effect/platform-bun";
+import { and, inArray, not } from "drizzle-orm";
+import { Cause, Effect } from "effect";
 
 import { app } from "./app.js";
+import { CaddyRoutes } from "./modules/deployments/caddy.js";
+import { containerMonitor } from "./modules/runtime/container-monitor.js";
+import { ContainerRuntime } from "./modules/runtime/docker.js";
+import * as logStreams from "./modules/logs/index.js";
 import { apiEnv } from "./shared/config/env.js";
 import { paths } from "./shared/config/paths.js";
-import { db } from "./shared/db/client.js";
+import { DatabaseClient } from "./shared/db/client.js";
+import { runMigrations } from "./shared/db/migrate.js";
 import { deployments } from "./shared/db/schema.js";
-import * as logStreams from "./modules/logs/index.js";
-import { stopContainer, removeContainer } from "./modules/runtime/docker.js";
-import { removeRoute } from "./modules/deployments/caddy.js";
+import { appRuntime, runAppEffect } from "./shared/effect/runtime.js";
+import type { AppServices } from "./shared/effect/runtime.js";
+import { DatabaseError } from "./shared/errors.js";
+import { appLogger } from "./shared/logger.js";
 
-// --- Startup ---
+const TERMINAL_STATUSES = ["running", "failed"] as const;
 
-const ensureDirectories = async () => {
-  await Promise.all([
-    mkdir(paths.data, { recursive: true }),
-    mkdir(paths.logs, { recursive: true }),
-    mkdir(paths.uploads, { recursive: true }),
-    mkdir(paths.sources, { recursive: true }),
-    mkdir(paths.builds, { recursive: true }),
-  ]);
-};
+const ensureDirectories = Effect.all(
+  [
+    Effect.promise(() => mkdir(paths.data, { recursive: true })),
+    Effect.promise(() => mkdir(paths.logs, { recursive: true })),
+    Effect.promise(() => mkdir(paths.uploads, { recursive: true })),
+    Effect.promise(() => mkdir(paths.sources, { recursive: true })),
+    Effect.promise(() => mkdir(paths.builds, { recursive: true })),
+  ],
+  { concurrency: "unbounded", discard: true },
+).pipe(Effect.withSpan("startup.ensure-directories"));
 
-const TERMINAL = ["running", "failed"] as const;
+const failOrphanedDeployments = Effect.gen(function* failOrphanedDeploymentsEffect() {
+  const db = yield* DatabaseClient;
+  const containers = yield* ContainerRuntime;
+  const caddy = yield* CaddyRoutes;
 
-const failOrphanedDeployments = async (): Promise<number> => {
-  const orphaned = await db
+  const orphaned = yield* db
     .select({ containerId: deployments.containerId, id: deployments.id })
     .from(deployments)
-    .where(and(not(inArray(deployments.status, [...TERMINAL]))));
+    .where(and(not(inArray(deployments.status, [...TERMINAL_STATUSES]))))
+    .pipe(
+      Effect.mapError(
+        (cause) => new DatabaseError({ cause, operation: "fetch orphaned deployments" }),
+      ),
+    );
 
   if (orphaned.length === 0) {
     return 0;
   }
 
-  // Best-effort cleanup: stop containers and remove Caddy routes in parallel.
-  // Errors are swallowed — the containers may already be dead after a crash.
-  await Promise.allSettled(
-    orphaned.flatMap((r) => [
-      r.containerId ? stopContainer(r.containerId) : Promise.resolve(),
-      r.containerId ? removeContainer(r.containerId) : Promise.resolve(),
-      removeRoute(r.id),
-    ]),
+  yield* Effect.forEach(
+    orphaned,
+    (row) =>
+      Effect.gen(function* cleanupOrphanEffect() {
+        if (row.containerId) {
+          yield* containers
+            .stopContainer(row.containerId)
+            .pipe(Effect.catchCause(() => Effect.void));
+          yield* containers
+            .removeContainer(row.containerId)
+            .pipe(Effect.catchCause(() => Effect.void));
+        }
+
+        yield* caddy.removeRoute(row.id).pipe(Effect.catchCause(() => Effect.void));
+      }),
+    { concurrency: 4, discard: true },
   );
 
-  const ids = orphaned.map((r) => r.id);
-  await db
+  const ids = orphaned.map((deployment) => deployment.id);
+
+  yield* db
     .update(deployments)
     .set({
       error: "server restarted while deployment was in progress",
       status: "failed",
     })
-    .where(inArray(deployments.id, ids));
+    .where(inArray(deployments.id, ids))
+    .pipe(
+      Effect.mapError(
+        (cause) => new DatabaseError({ cause, operation: "mark orphaned as failed" }),
+      ),
+      Effect.asVoid,
+    );
 
-  console.log(`[startup] marked ${ids.length} orphaned deployment(s) as failed`);
+  appLogger.warn({ count: ids.length }, "marked orphaned deployments as failed");
   return ids.length;
-};
+}).pipe(Effect.withSpan("startup.fail-orphaned-deployments"));
 
-// --- Shutdown ---
+const markInFlightAsFailed = Effect.gen(function* markInFlightAsFailedEffect() {
+  const db = yield* DatabaseClient;
 
-process.on("unhandledRejection", (reason) => {
-  console.error("[unhandledRejection]", reason);
-  process.exit(1);
-});
+  yield* db
+    .update(deployments)
+    .set({ error: "server shutting down", status: "failed" })
+    .where(and(not(inArray(deployments.status, [...TERMINAL_STATUSES]))))
+    .pipe(
+      Effect.mapError(
+        (cause) => new DatabaseError({ cause, operation: "mark in-flight as failed" }),
+      ),
+      Effect.asVoid,
+    );
+}).pipe(Effect.withSpan("shutdown.mark-in-flight-failed"));
 
-process.on("uncaughtException", (error) => {
-  console.error("[uncaughtException]", error);
-  process.exit(1);
-});
+const serveHttp = Effect.acquireRelease(
+  Effect.sync(() => {
+    const server = app.listen(apiEnv.PORT);
 
-const registerShutdownHooks = (cleanup: () => Promise<void>) => {
-  let shuttingDown = false;
+    appLogger.info({ url: `http://localhost:${apiEnv.PORT}/api` }, "Elysia server started");
+    appLogger.info(
+      { url: `http://localhost:${apiEnv.PORT}/api/openapi` },
+      "OpenAPI docs available",
+    );
 
-  const shutdown = async (signal: string) => {
-    if (shuttingDown) {
-      return;
-    }
-    shuttingDown = true;
-    console.log(`[shutdown] received ${signal}, cleaning up…`);
-    await cleanup();
-    process.exit(0);
-  };
+    return server;
+  }),
+  (server) => Effect.sync(() => server.stop(true)),
+);
 
-  process.on("SIGINT", () => shutdown("SIGINT"));
-  process.on("SIGTERM", () => shutdown("SIGTERM"));
-};
-
-// --- Bootstrap ---
-
-const bootstrap = async (): Promise<void> => {
-  await ensureDirectories();
-
-  migrate(db, { migrationsFolder: "src/shared/db/migrations" });
-
-  await failOrphanedDeployments();
-
-  const server = app.listen(apiEnv.PORT);
-  console.log(`🦊 Elysia running at http://localhost:${apiEnv.PORT}/api`);
-  console.log(`📚 OpenAPI docs at http://localhost:${apiEnv.PORT}/api/openapi`);
-
-  registerShutdownHooks(() => {
-    logStreams.stopAllStreams();
-    server.stop(true);
-    return Promise.resolve();
+const runAppProgram = <A, E>(effect: Effect.Effect<A, E, AppServices>) =>
+  Effect.tryPromise({
+    catch: (cause) => cause,
+    try: () => runAppEffect(effect),
   });
-};
 
-try {
-  await bootstrap();
-} catch (error) {
-  console.error("[fatal] bootstrap failed:", error);
-  process.exit(1);
-}
+const shutdown = Effect.gen(function* shutdownEffect() {
+  yield* Effect.promise(() => logStreams.stopAllStreams()).pipe(
+    Effect.catchCause(() => Effect.void),
+  );
+  yield* runAppProgram(markInFlightAsFailed).pipe(Effect.catchCause(() => Effect.void));
+  yield* Effect.promise(() => appRuntime.dispose()).pipe(Effect.catchCause(() => Effect.void));
+});
+
+const startup = Effect.gen(function* startupEffect() {
+  yield* ensureDirectories;
+  yield* runAppProgram(runMigrations());
+
+  const orphanCount = yield* runAppProgram(failOrphanedDeployments);
+  if (orphanCount > 0) {
+    appLogger.info({ count: orphanCount }, "orphaned deployments cleaned");
+  }
+});
+
+const main = Effect.gen(function* mainEffect() {
+  yield* startup;
+  yield* serveHttp;
+  yield* containerMonitor.pipe(Effect.forkScoped);
+  yield* Effect.addFinalizer(() => shutdown);
+  yield* Effect.never;
+}).pipe(
+  Effect.scoped,
+  Effect.catchCause((cause) =>
+    Effect.sync(() => {
+      appLogger.fatal({ cause: Cause.pretty(cause) }, "server failed");
+      process.exitCode = 1;
+    }),
+  ),
+);
+
+BunRuntime.runMain(main, { disableErrorReporting: true });

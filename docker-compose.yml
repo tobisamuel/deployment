@@ -1,9 +1,33 @@
 services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: deployment
+      POSTGRES_USER: deployment
+      POSTGRES_PASSWORD: deployment
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U deployment -d deployment"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    networks:
+      - control
+
   buildkit:
-    image: moby/buildkit:v0.29.0
-    command: --addr tcp://0.0.0.0:1234
+    image: moby/buildkit:v0.30.0
+    command: --addr unix:///run/buildkit/buildkitd.sock
     restart: unless-stopped
     privileged: true
+    volumes:
+      - buildkit_socket:/run/buildkit
+    healthcheck:
+      test: ["CMD", "buildctl", "--addr", "unix:///run/buildkit/buildkitd.sock", "debug", "workers"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
     networks:
       - control
 
@@ -13,6 +37,7 @@ services:
       dockerfile: infra/caddy/Dockerfile
       args:
         VITE_API_URL: http://localhost
+    command: caddy run --resume --config /etc/caddy/Caddyfile --adapter caddyfile
     restart: unless-stopped
     ports:
       - "80:80"
@@ -22,6 +47,12 @@ services:
       - ./infra/caddy/Caddyfile:/etc/caddy/Caddyfile
       - caddy_data:/data
       - caddy_config:/config
+      - caddy_admin:/run/caddy-admin
+    healthcheck:
+      test: ["CMD", "caddy", "validate", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
     networks:
       - control
       - deployment_apps
@@ -35,21 +66,36 @@ services:
     restart: unless-stopped
     environment:
       NODE_ENV: production
+      DATABASE_URL: postgres://deployment:deployment@postgres:5432/deployment
       DEPLOYMENT_HOST_SUFFIX: ${DEPLOYMENT_HOST_SUFFIX:-localhost}
-      BUILDKIT_HOST: tcp://buildkit:1234
+      BUILDKIT_HOST: unix:///run/buildkit/buildkitd.sock
+      CADDY_ADMIN_SOCKET: /run/caddy-admin/caddy-admin.sock
     volumes:
       - api_data:/data
+      - buildkit_socket:/run/buildkit
+      - caddy_admin:/run/caddy-admin
       - /var/run/docker.sock:/var/run/docker.sock
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:3001/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
     networks:
       - control
       - deployment_apps
     depends_on:
-      - buildkit
+      buildkit:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
 
 volumes:
   caddy_data:
   caddy_config:
+  caddy_admin:
+  buildkit_socket:
   api_data:
+  postgres_data:
 
 networks:
   control: {}

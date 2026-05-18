@@ -1,3 +1,5 @@
+import { Effect, Exit, PubSub, Scope } from "effect";
+
 export interface LogEntry {
   seq: number;
   ts: number;
@@ -5,67 +7,49 @@ export interface LogEntry {
   line: string;
 }
 
-export interface LogBus {
-  publish(channel: string, entry: LogEntry): void;
-  subscribe(channel: string, fromSeq?: number): { entries: LogEntry[]; unsubscribe: () => void };
-  history(channel: string, fromSeq?: number, limit?: number): LogEntry[];
+export interface LogSubscription {
+  subscription: PubSub.Subscription<LogEntry>;
+  unsubscribe(): void;
 }
 
-const MAX_BUFFER = 1000;
+const CHANNEL_CAPACITY = 256;
+const REPLAY_BUFFER = 1000;
 
-export class MemoryLogBus implements LogBus {
-  private readonly channels = new Map<string, LogEntry[]>();
-  private readonly subscribers = new Map<string, Set<(entry: LogEntry) => void>>();
+export class LogBus {
+  private readonly channels = new Map<string, PubSub.PubSub<LogEntry>>();
+
+  private hub(channel: string): PubSub.PubSub<LogEntry> {
+    let h = this.channels.get(channel);
+    if (!h) {
+      h = Effect.runSync(
+        PubSub.sliding<LogEntry>({ capacity: CHANNEL_CAPACITY, replay: REPLAY_BUFFER }),
+      );
+      this.channels.set(channel, h);
+    }
+    return h;
+  }
 
   publish(channel: string, entry: LogEntry): void {
-    const buffer = this.channels.get(channel) ?? [];
-    buffer.push(entry);
-
-    if (buffer.length > MAX_BUFFER) {
-      buffer.splice(0, buffer.length - MAX_BUFFER);
-    }
-
-    this.channels.set(channel, buffer);
-
-    const subscribers = this.subscribers.get(channel);
-
-    if (subscribers) {
-      for (const subscriber of subscribers) {
-        subscriber(entry);
-      }
-    }
+    PubSub.publishUnsafe(this.hub(channel), entry);
   }
 
-  subscribe(channel: string, fromSeq?: number): { entries: LogEntry[]; unsubscribe: () => void } {
-    const buffer = this.channels.get(channel) ?? [];
-    const entries = fromSeq ? buffer.filter((e) => e.seq > fromSeq) : [...buffer];
-
-    const handler = (entry: LogEntry) => {
-      if (fromSeq === undefined || entry.seq > fromSeq) {
-        entries.push(entry);
-      }
-    };
-
-    let subscribers = this.subscribers.get(channel);
-
-    if (!subscribers) {
-      subscribers = new Set();
-      this.subscribers.set(channel, subscribers);
-    }
-
-    subscribers.add(handler);
-
+  subscribe(channel: string): LogSubscription {
+    const h = this.hub(channel);
+    const scope = Scope.makeUnsafe();
+    const subscription = Effect.runSync(
+      PubSub.subscribe(h).pipe(Effect.provideService(Scope.Scope, scope)),
+    );
     return {
-      entries,
-      unsubscribe: () => {
-        subscribers?.delete(handler);
-      },
+      subscription,
+      unsubscribe: () => Effect.runFork(Scope.close(scope, Exit.void)),
     };
   }
 
-  history(channel: string, fromSeq?: number, limit = 100): LogEntry[] {
-    const buffer = this.channels.get(channel) ?? [];
-    const filtered = fromSeq ? buffer.filter((e) => e.seq > fromSeq) : buffer;
-    return filtered.slice(-limit);
+  cleanup(channel: string): void {
+    const h = this.channels.get(channel);
+    if (h) {
+      Effect.runFork(PubSub.shutdown(h));
+      this.channels.delete(channel);
+    }
   }
 }

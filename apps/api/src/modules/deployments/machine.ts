@@ -1,4 +1,3 @@
-import { illegalTransition } from "../../shared/errors.js";
 import type { DeploymentStatus, DeploymentEvent } from "./types.js";
 
 const TRANSITIONS: Record<DeploymentStatus, DeploymentStatus[]> = {
@@ -52,7 +51,8 @@ export const transition = (status: DeploymentStatus, event: DeploymentEvent): De
     }
 
     default: {
-      throw illegalTransition(status, event.type);
+      // Caller wraps with Effect.sync — this throw becomes a defect (Die).
+      throw new Error(`illegal state machine transition: ${status} -> ${event.type}`);
     }
   }
 };

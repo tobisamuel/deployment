@@ -1,10 +1,8 @@
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, pgTable, text, timestamp } from "drizzle-orm/pg-core";
 
-export const deployments = sqliteTable("deployments", {
+export const deployments = pgTable("deployments", {
   containerId: text("container_id"),
-  createdAt: integer("created_at", { mode: "timestamp" })
-    .notNull()
-    .$defaultFn(() => new Date()),
+  createdAt: timestamp("created_at", { mode: "date" }).notNull().defaultNow(),
   error: text("error"),
   id: text("id").primaryKey(),
   imageTag: text("image_tag"),
@@ -15,17 +13,12 @@ export const deployments = sqliteTable("deployments", {
   })
     .notNull()
     .default("pending"),
-  updatedAt: integer("updated_at", { mode: "timestamp" })
-    .notNull()
-    .$defaultFn(() => new Date())
-    .$onUpdateFn(() => new Date()),
+  updatedAt: timestamp("updated_at", { mode: "date" }).notNull().defaultNow(),
   url: text("url"),
 });
 
-export const uploads = sqliteTable("uploads", {
-  createdAt: integer("created_at", { mode: "timestamp" })
-    .notNull()
-    .$defaultFn(() => new Date()),
+export const uploads = pgTable("uploads", {
+  createdAt: timestamp("created_at", { mode: "date" }).notNull().defaultNow(),
   filename: text("filename").notNull(),
   id: text("id").primaryKey(),
   mimeType: text("mime_type"),

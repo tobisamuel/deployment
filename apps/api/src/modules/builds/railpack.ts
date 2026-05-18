@@ -1,14 +1,17 @@
-import { cp, mkdir, rm, writeFile } from "node:fs/promises";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { createInterface } from "node:readline/promises";
+import { cp, mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
+import { Context, Effect, Layer } from "effect";
+import { ChildProcessSpawner } from "effect/unstable/process";
+
+import { ExternalError } from "../../shared/errors.js";
 import { paths } from "../../shared/config/paths.js";
+import { runProcess } from "../../shared/effect/process.js";
+import { tryExternal } from "../../shared/effect/try.js";
 import { loadImage } from "../runtime/docker.js";
 
 const BUILDKIT_HOST = process.env.BUILDKIT_HOST ?? "tcp://buildkit:1234";
-const RAILPACK_FRONTEND = "ghcr.io/railwayapp/railpack-frontend";
+const RAILPACK_FRONTEND = "ghcr.io/railwayapp/railpack-frontend:v0.23.0";
 
 interface BuildctlSpec {
   addr: string;
@@ -44,94 +47,130 @@ const buildctlArgs = (spec: BuildctlSpec): string[] => {
   return args;
 };
 
-const runLogged = async (cmd: string, args: string[], onLog: (line: string) => void) => {
-  onLog(`$ ${cmd} ${args.join(" ")}`);
+const runLogged = (
+  cmd: string,
+  args: string[],
+  onLog: (line: string) => void,
+) =>
+  Effect.sync(() => onLog(`$ ${cmd} ${args.join(" ")}`)).pipe(
+    Effect.andThen(
+      runProcess({
+        args,
+        cmd,
+        onStderr: onLog,
+        onStdout: onLog,
+        operation: `run ${cmd}`,
+      }),
+    ),
+  );
 
-  const child = spawn(cmd, args, { stdio: ["ignore", "pipe", "pipe"] });
+const externalTimeout = (operation: string) =>
+  Effect.mapError((cause: unknown) => new ExternalError({ cause, operation }));
 
-  if (!child.stdout || !child.stderr) {
-    throw new Error(`failed to open stdio streams for ${cmd}`);
-  }
-
-  const stderrLines: string[] = [];
-
-  const stdoutReader = createInterface({ input: child.stdout });
-  const stderrReader = createInterface({ input: child.stderr });
-
-  const stdoutLoop = (async () => {
-    for await (const line of stdoutReader) {
-      onLog(line);
-    }
-  })();
-
-  const stderrLoop = (async () => {
-    for await (const line of stderrReader) {
-      stderrLines.push(line);
-      onLog(line);
-    }
-  })();
-
-  const closeEvent = once(child, "close");
-
-  const [exitCode]: (number | null)[] = await closeEvent;
-
-  await Promise.allSettled([stdoutLoop, stderrLoop]);
-
-  if (exitCode !== 0) {
-    throw new Error(
-      `${cmd} exited with code ${exitCode}${stderrLines.length ? `\n${stderrLines.join("\n")}` : ""}`,
-    );
-  }
-};
-
-export const runBuild = async (opts: {
+export const runBuild = (opts: {
   deploymentId: string;
   sourcePath: string;
   tag: string;
   onLog: (line: string) => void;
-}): Promise<{ imageTag: string; planPath: string; infoPath: string; buildSpecPath: string }> => {
-  const buildDir = join(paths.builds, opts.deploymentId);
-  await rm(buildDir, { force: true, recursive: true });
-  await mkdir(buildDir, { recursive: true });
+}) =>
+  Effect.gen(function* runBuildEffect() {
+    const buildDir = join(paths.builds, opts.deploymentId);
+    yield* tryExternal("reset build directory", () =>
+      rm(buildDir, { force: true, recursive: true }),
+    );
+    yield* tryExternal("create build directory", () =>
+      mkdir(buildDir, { recursive: true }),
+    );
 
-  const planPath = join(buildDir, "railpack-plan.json");
-  const infoPath = join(buildDir, "railpack-info.json");
-  const buildSpecPath = join(buildDir, "buildkit-spec.json");
-  const imageTarPath = join(buildDir, "image.tar");
+    const planPath = join(buildDir, "railpack-plan.json");
+    const infoPath = join(buildDir, "railpack-info.json");
+    const imageTarPath = join(buildDir, "image.tar");
 
-  await runLogged(
-    "railpack",
-    ["prepare", opts.sourcePath, "--plan-out", planPath, "--info-out", infoPath],
-    opts.onLog,
+    yield* runLogged(
+      "railpack",
+      [
+        "prepare",
+        opts.sourcePath,
+        "--plan-out",
+        planPath,
+        "--info-out",
+        infoPath,
+      ],
+      opts.onLog,
+    ).pipe(
+      Effect.timeout("2 minutes"),
+      externalTimeout("prepare Railpack build"),
+    );
+
+    yield* tryExternal("copy Railpack plan into source", () =>
+      cp(planPath, join(opts.sourcePath, "railpack-plan.json")),
+    );
+
+    const spec: BuildctlSpec = {
+      addr: BUILDKIT_HOST,
+      frontend: "gateway.v0",
+      locals: {
+        context: opts.sourcePath,
+        dockerfile: opts.sourcePath,
+      },
+      opts: {
+        "cache-key": `dep-${opts.deploymentId.slice(0, 8)}`,
+        source: RAILPACK_FRONTEND,
+      },
+      output: {
+        dest: imageTarPath,
+        name: opts.tag,
+        type: "docker",
+      },
+      progress: "plain",
+    };
+
+    yield* runLogged("buildctl", buildctlArgs(spec), opts.onLog).pipe(
+      Effect.timeout("10 minutes"),
+      externalTimeout("run BuildKit build"),
+    );
+
+    yield* tryExternal(
+      "load built Docker image",
+      () => loadImage(imageTarPath, opts.onLog),
+      {
+        timeout: "3 minutes",
+      },
+    );
+
+    yield* tryExternal("clean up build directory", () =>
+      rm(buildDir, { force: true, recursive: true }),
+    ).pipe(Effect.catchCause(() => Effect.void));
+
+    return { imageTag: opts.tag };
+  }).pipe(Effect.withSpan("BuildRunner.runBuild"));
+
+export interface BuildResult {
+  imageTag: string;
+}
+
+export class BuildRunner extends Context.Service<
+  BuildRunner,
+  {
+    runBuild(
+      opts: Parameters<typeof runBuild>[0],
+    ): Effect.Effect<BuildResult, ExternalError>;
+  }
+>()("app/BuildRunner") {
+  static readonly layer = Layer.effect(
+    BuildRunner,
+    Effect.gen(function* layer() {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+
+      return BuildRunner.of({
+        runBuild: (opts) =>
+          runBuild(opts).pipe(
+            Effect.provideService(
+              ChildProcessSpawner.ChildProcessSpawner,
+              spawner,
+            ),
+          ),
+      });
+    }),
   );
-
-  await cp(planPath, join(opts.sourcePath, "railpack-plan.json"));
-
-  const spec: BuildctlSpec = {
-    addr: BUILDKIT_HOST,
-    frontend: "gateway.v0",
-    locals: {
-      context: opts.sourcePath,
-      dockerfile: opts.sourcePath,
-    },
-    opts: {
-      source: RAILPACK_FRONTEND,
-    },
-    output: {
-      dest: imageTarPath,
-      name: opts.tag,
-      type: "docker",
-    },
-    progress: "plain",
-  };
-
-  await writeFile(buildSpecPath, `${JSON.stringify(spec, null, 2)}\n`);
-
-  opts.onLog(`buildctl spec written: ${buildSpecPath}`);
-
-  await runLogged("buildctl", buildctlArgs(spec), opts.onLog);
-
-  await loadImage(imageTarPath, opts.onLog);
-
-  return { buildSpecPath, imageTag: opts.tag, infoPath, planPath };
-};
+}
